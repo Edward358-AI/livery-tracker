@@ -234,9 +234,28 @@ class FlightStore:
         path = flights_file()
         self.events = {}
         if path.exists():
-            for raw in json.loads(path.read_text(encoding="utf-8")):
-                ev = FlightEvent.from_dict(raw)
-                self.events[ev.id] = ev
+            try:
+                for raw in json.loads(path.read_text(encoding="utf-8")):
+                    ev = FlightEvent.from_dict(raw)
+                    self.events[ev.id] = ev
+            except Exception as exc:  # noqa: BLE001
+                # A corrupt state file (power cut mid-write) must never brick
+                # startup: quarantine it and start the day empty — the next
+                # harvest or /refresh re-derives everything pending, and
+                # concluded legs are already in history.jsonl.
+                quarantine = path.with_name(
+                    path.name + ".corrupt-" + datetime.now().strftime("%Y%m%dT%H%M%S")
+                )
+                try:
+                    path.replace(quarantine)
+                except OSError:
+                    quarantine = path  # couldn't move it; at least keep running
+                log.error(
+                    "flights_today.json is corrupt (%s) — quarantined to %s; "
+                    "starting with an empty day, run /refresh to re-derive it",
+                    exc, quarantine.name,
+                )
+                self.events = {}
         self._snapshots = {ev.id: self._snapshot(ev) for ev in self.events.values()}
 
     def save(self) -> None:

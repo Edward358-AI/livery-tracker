@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import time
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
+
+log = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT_ROOT / ".env"
@@ -44,11 +47,18 @@ def flights_file() -> Path:
 
 
 def atomic_write_json(path: Path, payload: Any) -> None:
-    """Write JSON via a temp file + os.replace so a crash never corrupts state."""
+    """Write JSON via temp file + fsync + os.replace so neither a crash nor a
+    power cut corrupts state.
+
+    The fsync matters: without it a power loss can persist the rename but not
+    the data, leaving a correctly-sized file of NUL bytes (seen 2026-10-10,
+    flights_today.json)."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
         for attempt in range(ATOMIC_REPLACE_ATTEMPTS):
             try:
                 os.replace(tmp, path)
@@ -126,25 +136,37 @@ class Config:
 
     @classmethod
     def load(cls) -> "Config":
+        """Load config, falling back to the .bak copy if the file is corrupt.
+
+        The watchlist is the one file whose loss actually hurts, so a save
+        keeps two durable copies and a load survives either going bad."""
         path = config_file()
-        if not path.exists():
-            return cls()
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return cls(
-            target_airports=raw.get("target_airports", {}),
-            watchlist=raw.get("watchlist", {}),
-            digest_group_by=raw.get("digest_group_by", "airport"),
-        )
+        for candidate in (path, path.with_name(path.name + ".bak")):
+            if not candidate.exists():
+                continue
+            try:
+                raw = json.loads(candidate.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                log.error("%s is corrupt (%s) — trying the next copy",
+                          candidate.name, exc)
+                continue
+            if candidate != path:
+                log.warning("Config restored from backup %s", candidate.name)
+            return cls(
+                target_airports=raw.get("target_airports", {}),
+                watchlist=raw.get("watchlist", {}),
+                digest_group_by=raw.get("digest_group_by", "airport"),
+            )
+        return cls()
 
     def save(self) -> None:
-        atomic_write_json(
-            config_file(),
-            {
-                "target_airports": self.target_airports,
-                "watchlist": self.watchlist,
-                "digest_group_by": self.digest_group_by,
-            },
-        )
+        payload = {
+            "target_airports": self.target_airports,
+            "watchlist": self.watchlist,
+            "digest_group_by": self.digest_group_by,
+        }
+        atomic_write_json(config_file(), payload)
+        atomic_write_json(config_file().with_name(config_file().name + ".bak"), payload)
 
     # -- helpers -----------------------------------------------------------
 
